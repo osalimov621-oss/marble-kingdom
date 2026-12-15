@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marble Kingdom</title>
+<link href="https://fonts.googleapis.com/css2?family=Young+Serif&family=Nunito:wght@600&display=swap" rel="stylesheet">
+<style>
+  :root { --sky-top: #1B1F4B; --sky-bottom: #6A4C93; --cream: #FFF1D6; --brass: #D9AE55; }
+  @media (prefers-color-scheme: dark) {
+    :root { color-scheme: dark; --sky-top: #12153A; --sky-bottom: #4E3872; }
+  }
+  * { margin: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    display: flex; flex-direction: column;
+    background: linear-gradient(var(--sky-top), var(--sky-bottom));
+    color: var(--cream); font-family: Nunito, system-ui, sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; gap: 8px 24px;
+    justify-content: space-between; align-items: baseline; padding: 20px 28px;
+  }
+  h1 { font: 400 2rem "Young Serif", Georgia, serif; }
+  #panel {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(90%, 340px); padding: 28px; text-align: center;
+    background: var(--sky-top); border: 2px solid var(--brass); border-radius: 18px;
+    box-shadow: 0 16px 40px rgba(10, 8, 30, 0.6);
+  }
+  #panel[hidden] { display: none; }
+  h2 { font: 400 1.5rem "Young Serif", Georgia, serif; margin-bottom: 18px; }
+  button {
+    font: 600 1rem Nunito, system-ui, sans-serif; padding: 10px 24px; cursor: pointer;
+    background: var(--brass); color: #1B1F4B; border: 0; border-radius: 99px;
+    box-shadow: 0 4px 0 #8A6A2A; transition: transform 0.15s;
+  }
+  button:hover { transform: translateY(-2px); }
+  button:active { transform: translateY(2px); box-shadow: 0 1px 0 #8A6A2A; }
+  header p { color: var(--brass); font-size: 1.1rem; }
+  main { flex: 1; min-height: 0; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer { text-align: center; padding: 12px 16px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marble Kingdom</h1>
+  <p id="hud" aria-live="polite"></p>
+</header>
+<main id="stage"></main>
+<div id="panel" hidden><h2></h2><button></button></div>
+<footer>Tilt with the arrow keys, or drag with your mouse or finger</footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- 1. THE LEVELS: 11 rows, 11 characters each ----------
+// # wall   . floor   o hole   * gem   S start   F flag
+const LEVELS = [
+  { name: "The Gate", rows: [
+    "###########",
+    "#S..#....*#",
+    "#...#.o...#",
+    "#.o.#...###",
+    "#...###...#",
+    "#.*.......#",
+    "###...o.#.#",
+    "#...#...#.#",
+    "#.o.#.*...#",
+    "#*..#...oF#",
+    "###########" ] },
+  { name: "The Courtyard", rows: [
+    "###########",
+    "#S....#..*#",
+    "#.###.#.o.#",
+    "#.#*......#",
+    "#.#.###.#.#",
+    "#...o*#.#.#",
+    "###.#.#.#o#",
+    "#o..#...#.#",
+    "#.#.###...#",
+    "#*..o...#F#",
+    "###########" ] },
+  { name: "The Crown Tower", rows: [
+    "###########",
+    "#S......#*#",
+    "###.#.#.#.#",
+    "#*..#.#...#",
+    "#.#o#.###.#",
+    "#.#...o*..#",
+    "#.#####.#.#",
+    "#...o...#.#",
+    "#o#.#.###.#",
+    "#*..#o..oF#",
+    "###########" ] }
+];
+
+// SOLVER: flood out from S without entering walls or holes,
+// then check that every gem and the flag were reached
+function solve(rows) {
+  const start = rows.join("").indexOf("S");
+  const queue = [[Math.floor(start / 11), start % 11]];
+  const seen = new Set([queue[0].join()]);
+  for (const [r, c] of queue) {
+    [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(([dr, dc]) => {
+      const next = [r + dr, c + dc];
+      const ch = (rows[next[0]] || "")[next[1]];
+      if (!ch || ch === "#" || ch === "o" || seen.has(next.join())) return;
+      seen.add(next.join());
+      queue.push(next);
+    });
+  }
+  const missed = [];
+  rows.forEach((row, r) => [...row].forEach((ch, c) => {
+    if ((ch === "*" || ch === "F") && !seen.has(r + "," + c)) missed.push({ ch, r, c });
+  }));
+  const flags = rows.join("").split("F").length - 1;
+  return { ok: start >= 0 && flags === 1 && missed.length === 0, missed };
+}
+
+// ---------- 2. SCENE, CAMERA, RENDERER ----------
+const stage = document.getElementById("stage");
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+stage.appendChild(renderer.domElement);
+
+// ---------- 3. LIGHTS ----------
+scene.add(new THREE.HemisphereLight(0xcfc4ff, 0x5a3a28, 0.65));
+const sun = new THREE.DirectionalLight(0xffe2b8, 0.85);
+sun.position.set(-6, 12, 4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+// ---------- 4. MATERIALS ----------
+const mat = (color, extra) =>
+  new THREE.MeshStandardMaterial(Object.assign({ color: color, roughness: 0.65 }, extra));
+const honey  = mat(0xC98A4B);
+const honey2 = mat(0xBD7F43);
+const walnut = mat(0x6B3F24);
+const brass  = mat(0xD9AE55, { metalness: 0.6, roughness: 0.3 });
+const cyan   = mat(0x3EE6E0, { emissive: 0x147f7c, roughness: 0.2, flatShading: true });
+const cream  = mat(0xFFF1D6, { roughness: 0.15, metalness: 0.2 });
+const dark   = mat(0x160D12, { roughness: 1 });
+
+const board = new THREE.Group();
+scene.add(board);
+
+function add(geometry, material, x, y, z) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+// A square floor tile with a real round hole cut through it
+function holeTileGeometry() {
+  const square = new THREE.Shape();
+  square.moveTo(-0.5, -0.5);
+  square.lineTo(0.5, -0.5);
+  square.lineTo(0.5, 0.5);
+  square.lineTo(-0.5, 0.5);
+  const circle = new THREE.Path();
+  circle.absarc(0, 0, 0.34, 0, Math.PI * 2, true);
+  square.holes.push(circle);
+  const geo = new THREE.ExtrudeGeometry(square, { depth: 0.4, bevelEnabled: false, curveSegments: 32 });
+  geo.rotateX(-Math.PI / 2);   // lay it flat
+  geo.translate(0, -0.4, 0);   // top surface sits at height 0
+  return geo;
+}
+
+// ---------- 5. BUILD A BOARD FROM THE TEXT ----------
+const tile = new THREE.BoxGeometry(1, 0.4, 1);
+const wall = new THREE.BoxGeometry(1, 0.6, 1);
+const holeTile = holeTileGeometry();
+const ring = new THREE.TorusGeometry(0.36, 0.055, 12, 40);
+const gemShape = new THREE.OctahedronGeometry(0.28);
+const pole = new THREE.CylinderGeometry(0.04, 0.04, 1.3, 12);
+const pennant = new THREE.Shape();
+pennant.moveTo(0, 0);
+pennant.lineTo(0.6, -0.2);
+pennant.lineTo(0, -0.4);
+const cloth = new THREE.ShapeGeometry(pennant);
+const flagMat = mat(0x8A8199, { side: THREE.DoubleSide });   // grey = locked
+
+let parent = board;
+// Dark bottom (seen through the holes) and a brass trim around the edge
+add(new THREE.BoxGeometry(11, 0.2, 11), dark, 0, -0.5, 0);
+[-5.56, 5.56].forEach(side => {
+  add(new THREE.BoxGeometry(11.24, 0.16, 0.12), brass, 0, -0.3, side);
+  add(new THREE.BoxGeometry(0.12, 0.16, 11), brass, side, -0.3, 0);
+});
+const marble = add(new THREE.SphereGeometry(0.3, 32, 24), cream, 0, 0.3, 0);
+
+let walls = [], holes = [], gems = [], flag, start, levelGroup;
+
+function buildLevel(rows) {
+  if (levelGroup) board.remove(levelGroup);
+  levelGroup = parent = new THREE.Group();
+  board.add(levelGroup);
+  walls = []; holes = []; gems = [];
+
+  rows.forEach((row, r) => {
+    [...row].forEach((ch, c) => {
+      const x = c - 5, z = r - 5;            // centre the board
+      const wood = (r + c) % 2 ? honey : honey2;
+      if (ch === "o") {
+        add(holeTile, wood, x, 0, z);
+        add(ring, brass, x, 0.02, z).rotation.x = Math.PI / 2;
+        holes.push({ x, z });
+        return;
+      }
+      add(tile, wood, x, -0.2, z);
+      if (ch === "#") { add(wall, walnut, x, 0.3, z); walls.push({ x, z }); }
+      if (ch === "*") {
+        const gem = add(gemShape, cyan, x, 0.42, z);
+        gem.scale.y = 1.3;
+        gems.push(gem);
+      }
+      if (ch === "S") start = { x, z };
+      if (ch === "F") {
+        add(pole, brass, x, 0.65, z);
+        add(cloth, flagMat, x, 1.3, z);
+        flag = { x, z };
+      }
+    });
+  });
+}
+
+// ---------- 6. SOFT SHADOW UNDER THE FLOATING BOARD ----------
+const blur = document.createElement("canvas");
+blur.width = blur.height = 128;
+const ctx = blur.getContext("2d");
+const fade = ctx.createRadialGradient(64, 64, 10, 64, 64, 64);
+fade.addColorStop(0, "rgba(10,8,30,0.6)");
+fade.addColorStop(1, "rgba(10,8,30,0)");
+ctx.fillStyle = fade;
+ctx.fillRect(0, 0, 128, 128);
+const under = new THREE.Mesh(
+  new THREE.PlaneGeometry(17, 17),
+  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(blur), transparent: true, depthWrite: false })
+);
+under.rotation.x = -Math.PI / 2;
+under.position.set(0, -2.5, 0.8);
+scene.add(under);
+
+// ---------- 7. FIT TO THE SCREEN AND DRAW ----------
+function resize() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  const distance = 22 * Math.max(1, h / w);   // step back on tall phone screens
+  camera.position.set(0, distance * 0.82, distance * 0.57);
+  camera.lookAt(0, 0, 0);
+  camera.updateProjectionMatrix();
+  renderer.render(scene, camera);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------- 8. CONTROLS ----------
+const keys = new Set();
+const drag = { active: false, startX: 0, startY: 0, x: 0, z: 0 };
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+window.addEventListener("keydown", e => {
+  if (!e.key.startsWith("Arrow")) return;
+  e.preventDefault();                       // stop the page scrolling
+  keys.add(e.key);
+});
+window.addEventListener("keyup", e => keys.delete(e.key));
+window.addEventListener("blur", () => keys.clear());
+
+const canvas = renderer.domElement;
+canvas.addEventListener("pointerdown", e => {
+  if (drag.active) return;                  // ignore a second finger
+  Object.assign(drag, { active: true, id: e.pointerId, startX: e.clientX, startY: e.clientY });
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!drag.active || e.pointerId !== drag.id) return;
+  drag.x = clamp((e.clientX - drag.startX) / 100, -1, 1);   // 100px = full tilt
+  drag.z = clamp((e.clientY - drag.startY) / 100, -1, 1);
+});
+function endDrag(e) {
+  if (e.pointerId !== drag.id) return;
+  Object.assign(drag, { active: false, x: 0, z: 0 });
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+
+// ---------- 9. PHYSICS ----------
+const RADIUS = 0.3;       // marble size
+const MAX_TILT = 0.2;     // radians (about 11 degrees)
+const GRAVITY = 30;       // higher = faster rolling
+const FRICTION = 0.9;     // higher = stops sooner
+const BOUNCE = 0.4;       // 0 = no bounce, 1 = full bounce
+const MAX_SPEED = 8;      // tiles per second
+const STEP = 1 / 240;     // tiny steps stop the marble skipping through walls
+const velocity = { x: 0, z: 0 };
+
+// Distance from the marble to the nearest point of a wall block
+function nearest(w) {
+  const dx = marble.position.x - clamp(marble.position.x, w.x - 0.5, w.x + 0.5);
+  const dz = marble.position.z - clamp(marble.position.z, w.z - 0.5, w.z + 0.5);
+  return { dx: dx, dz: dz, dist: Math.hypot(dx, dz) };
+}
+
+function bounceOffWalls() {
+  walls
+    .filter(w => nearest(w).dist < RADIUS)
+    .sort((a, b) => nearest(a).dist - nearest(b).dist)
+    .forEach(w => {
+      const { dx, dz, dist } = nearest(w);
+      if (dist >= RADIUS || dist === 0) return;
+      const nx = dx / dist, nz = dz / dist;       // direction away from the wall
+      marble.position.x += nx * (RADIUS - dist);  // push the marble out
+      marble.position.z += nz * (RADIUS - dist);
+      const into = velocity.x * nx + velocity.z * nz;
+      if (into < 0) {                             // moving into the wall
+        velocity.x -= (1 + BOUNCE) * into * nx;
+        velocity.z -= (1 + BOUNCE) * into * nz;
+      }
+    });
+}
+
+function physicsStep() {
+  // the steeper the slope, the faster the marble speeds up
+  velocity.x += GRAVITY * Math.sin(-board.rotation.z) * STEP;
+  velocity.z += GRAVITY * Math.sin(board.rotation.x) * STEP;
+
+  const slow = Math.exp(-FRICTION * STEP);
+  velocity.x *= slow;
+  velocity.z *= slow;
+
+  const speed = Math.hypot(velocity.x, velocity.z);
+  if (speed > MAX_SPEED) {
+    velocity.x *= MAX_SPEED / speed;
+    velocity.z *= MAX_SPEED / speed;
+  }
+
+  marble.position.x += velocity.x * STEP;
+  marble.position.z += velocity.z * STEP;
+  bounceOffWalls();
+}
+
+// A thin brass band so you can see the marble roll
+const band = new THREE.Mesh(new THREE.TorusGeometry(RADIUS, 0.022, 8, 40), brass);
+marble.add(band);
+const spinAxis = new THREE.Vector3();
+const spin = new THREE.Quaternion();
+
+function rollMarble(seconds) {
+  const speed = Math.hypot(velocity.x, velocity.z);
+  if (speed < 0.001) return;
+  spinAxis.set(velocity.z, 0, -velocity.x).normalize();
+  spin.setFromAxisAngle(spinAxis, speed * seconds / RADIUS);
+  marble.quaternion.premultiply(spin);
+}
+
+// ---------- 10. GAME RULES ----------
+const hud = document.getElementById("hud");
+const panel = document.getElementById("panel");
+const panelText = panel.querySelector("h2");
+const button = panel.querySelector("button");
+let current = 0, total = 0, state = "play", fallTime = 0, pit;
+
+const gemsLeft = () => gems.filter(g => g.visible).length;
+const near = (p, d) => Math.hypot(marble.position.x - p.x, marble.position.z - p.z) < d;
+
+function updateHud(note) {
+  hud.textContent = "Level " + (current + 1) + ": " + LEVELS[current].name +
+    "  ◆ " + (total - gemsLeft()) + " / " + total + (note ? "  " + note : "");
+}
+
+function resetMarble() {
+  marble.position.set(start.x, 0.3, start.z);
+  marble.scale.setScalar(1);
+  velocity.x = velocity.z = 0;
+  state = "play";
+}
+
+function loadLevel(i) {
+  current = i;
+  buildLevel(LEVELS[i].rows);
+  total = gems.length;
+  flagMat.color.set(0x8A8199);
+  flagMat.emissive.set(0x000000);
+  panel.hidden = true;
+  keys.clear();
+  board.rotation.set(0, 0, 0);
+  resetMarble();
+  updateHud();
+  if (!solve(LEVELS[i].rows).ok) updateHud("This level cannot be solved");
+}
+
+function checkTiles() {
+  pit = holes.find(h => near(h, 0.3));
+  if (pit) { state = "fall"; fallTime = 0; return; }
+
+  gems.forEach(g => {
+    if (!g.visible || !near(g.position, 0.45)) return;
+    g.visible = false;
+    if (gemsLeft() === 0) {
+      flagMat.color.set(0x3EE6E0);
+      flagMat.emissive.set(0x147f7c);
+      updateHud("The flag is open!");
+    } else updateHud();
+  });
+
+  if (near(flag, 0.45)) {
+    if (gemsLeft() > 0) return updateHud("Collect every gem first");
+    state = "won";
+    const last = current === LEVELS.length - 1;
+    panelText.textContent = last ? "The kingdom is yours!" : "Level complete!";
+    button.textContent = last ? "Play again" : "Next level";
+    panel.hidden = false;
+    button.focus();
+  }
+}
+
+button.addEventListener("click", () => loadLevel((current + 1) % LEVELS.length));
+
+// ---------- 11. GAME LOOP ----------
+let last = performance.now();
+let waiting = 0;
+
+function loop(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+
+  const arrow = (plus, minus) => (keys.has(plus) ? 1 : 0) - (keys.has(minus) ? 1 : 0);
+  const inputX = clamp(arrow("ArrowRight", "ArrowLeft") + drag.x, -1, 1);
+  const inputZ = clamp(arrow("ArrowDown", "ArrowUp") + drag.z, -1, 1);
+
+  // ease the board towards the tilt you asked for
+  const ease = 1 - Math.exp(-10 * dt);
+  board.rotation.z += (-inputX * MAX_TILT - board.rotation.z) * ease;
+  board.rotation.x += (inputZ * MAX_TILT - board.rotation.x) * ease;
+
+  if (state === "play") {
+    waiting += dt;
+    while (waiting >= STEP && state === "play") {
+      physicsStep();
+      checkTiles();
+      waiting -= STEP;
+    }
+    rollMarble(dt);
+  } else if (state === "fall") {             // sink into the hole, then restart
+    fallTime += dt;
+    marble.position.x += (pit.x - marble.position.x) * 0.2;
+    marble.position.z += (pit.z - marble.position.z) * 0.2;
+    marble.position.y -= 1.2 * dt;
+    marble.scale.setScalar(Math.max(0.3, 1 - fallTime));
+    if (fallTime > 0.6) resetMarble();
+  }
+
+  gems.forEach(g => g.rotation.y += 2 * dt); // spinning gems
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+loadLevel(0);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
